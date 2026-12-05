@@ -180,6 +180,50 @@ As an example, to display a hash of the Filth in bold HTML, you could to do this
     >>> scrubber.clean("contact me on (478)345-1309 or joe@example.com")
     'contact me on <b>PHONE-DB92D</b> or <b>EMAIL-028CC</b>'
 
+Sharing replacement numbers across reports
+-----------------------------------------
+
+The counted labels produced by ``FilthReplacer(include_count=True)`` normally use a single
+process-wide lookup table, so documents that are unrelated to each other can influence which
+number a particular piece of filth receives.  A :class:`scrubadub.NumberingScope` provides an
+independent numbering table that can be shared by a group of reports::
+
+    import scrubadub
+    from scrubadub.post_processors import FilthReplacer
+
+    scope = scrubadub.NumberingScope()
+    scrubber = scrubadub.Scrubber(post_processor_list=[
+        FilthReplacer(include_type=True, include_count=True, include_hash=False),
+    ])
+
+    # Passing the same scope object makes numbering continue across calls; the same
+    # (type, lower-cased text) pair always gets the same number.
+    scrubber.clean("Contact me at joe@example.com", numbering=scope)
+    # 'Contact me at EMAIL-0'
+    scrubber.clean("Ask joe@example.com or jane@example.com", numbering=scope)
+    # 'Ask EMAIL-0 or EMAIL-1'
+
+    # It works with lists and string-keyed dicts of documents too; the container type and
+    # order of the returned documents match the input.  Numbering follows list order or
+    # ascending dictionary keys, and within a document start position (longer matches first
+    # at the same start).
+    scrubber.clean_documents(
+        {"report-1.txt": "joe@example.com", "report-2.txt": "jane@example.com"},
+        numbering=scope,
+    )
+    # {'report-1.txt': 'EMAIL-0', 'report-2.txt': 'EMAIL-1'}
+
+    scope.lookup("email", "joe@example.com")  # 0
+
+Each ``Filth.type`` is numbered from ``0`` independently, and each scope has its own table
+that never shares numbers with the legacy ``FilthReplacer`` class-level lookup.  A cleaning
+call only commits its numbers when it succeeds; if it raises, none of its numbers are used and
+``scope.lookup`` cannot see tentative numbers.  When ``numbering`` is omitted or ``None`` the
+legacy behaviour is unchanged.  When a scope is supplied, the first post-processor must be the
+built-in ``FilthReplacer`` configured with ``include_type=True``, ``include_count=True`` and
+``include_hash=False``; a wrong ``numbering`` type or a dictionary with non-string keys raises
+``ValueError``.
+
 Adding and removing detectors
 -----------------------------
 

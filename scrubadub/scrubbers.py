@@ -1,11 +1,13 @@
 import warnings
-from typing import Optional, Sequence, Generator, Dict, Type, Union, List
+from typing import Optional, Sequence, Generator, Dict, Type, Union, List, Any
 
 from . import detectors
 from . import post_processors
 from .detectors import Detector
 from .post_processors import PostProcessor
-from .filth import Filth
+from .post_processors.filth_replacer import FilthReplacer
+from .filth import Filth, MergedFilth
+from .numbering import NumberingScope, _NumberingTransaction
 
 
 class Scrubber:
@@ -233,15 +235,27 @@ class Scrubber:
         else:
             self._post_processors.insert(index, post_processor)
 
-    def clean(self, text: str, **kwargs) -> str:
+    def clean(self, text: str, numbering: Optional[NumberingScope] = None, **kwargs) -> str:
         """This is the master method that cleans all of the filth out of the
         dirty dirty ``text``. All keyword arguments to this function are passed
         through to the  ``Filth.replace_with`` method to fine-tune how the
         ``Filth`` is cleaned.
+
+        :param numbering: An optional :class:`scrubadub.NumberingScope` used to share deterministic,
+            per-type replacement numbers between this and other cleaning calls that pass the same object.
+            When omitted or ``None`` the legacy behaviour (including the ``FilthReplacer`` class-level
+            lookup table) is used unchanged. When a scope is supplied the first post-processor must be a
+            built-in ``FilthReplacer(include_type=True, include_count=True, include_hash=False)``.
+        :type numbering: Optional[NumberingScope]
         """
         if 'replace_with' in kwargs:
             warnings.warn("Use of replace_with is depreciated in favour of using PostProcessors", DeprecationWarning)
 
+        if numbering is None:
+            return self._clean_without_numbering(text, **kwargs)
+        return self._clean_with_numbering(text=text, numbering=numbering, **kwargs)
+
+    def _clean_without_numbering(self, text: str, **kwargs) -> str:
         # We are collating all Filths so that they can all be passed to the post processing step together.
         # This is needed for some operations within the PostProcesssors.
         # It could be improved if we know which post processors need collated Filths.
@@ -249,16 +263,53 @@ class Scrubber:
         filth_list = self._post_process_filth_list(filth_list)
         return self._replace_text(text=text, filth_list=filth_list, document_name=None, **kwargs)
 
-    def clean_documents(self, documents: Union[Sequence[str], Dict[Optional[str], str]], **kwargs) -> \
+    def _clean_with_numbering(self, text: str, numbering: NumberingScope, **kwargs) -> str:
+        """Clean a single document using a transactional :class:`NumberingScope`."""
+        self._validate_numbering(numbering=numbering)
+
+        # The scope's call lock serialises whole calls sharing this scope; detection runs exactly once and
+        # the tentative numbers are committed only if every step below succeeds.
+        with numbering.transaction() as transaction:
+            # Use the same internal document representation as ``iter_filth`` ({None: text}) so that the
+            # resulting filths and the final replacement filter (document_name=None) match the normal path.
+            filth_list = list(
+                self.iter_filth_documents(documents={None: text}, run_post_processors=False)
+            )  # type: Sequence[Filth]
+
+            document_ranks = {None: 0}  # type: Dict[Optional[str], int]
+            ordered_leaves = self._ordered_numbering_leaves(filth_list, document_ranks)
+            for filth in ordered_leaves:
+                transaction.reserve(filth.type, filth.text)
+
+            filth_list = self._post_process_filth_list(filth_list, numbering=transaction)
+            return self._replace_text(text=text, filth_list=filth_list, document_name=None, **kwargs)
+
+    def clean_documents(self, documents: Union[Sequence[str], Dict[Optional[str], str]],
+                        numbering: Optional[NumberingScope] = None, **kwargs) -> \
             Union[Dict[Optional[str], str], Sequence[str]]:
         """This is the master method that cleans all of the filth out of the
         dirty dirty ``text``. All keyword arguments to this function are passed
         through to the  ``Filth.replace_with`` method to fine-tune how the
         ``Filth`` is cleaned.
+
+        :param numbering: An optional :class:`scrubadub.NumberingScope` used to share deterministic,
+            per-type replacement numbers across the documents in this call and across other calls that pass
+            the same object. Documents are numbered in list order, or by ascending dictionary key; within a
+            document by start position (longer first at the same start). When omitted or ``None`` the
+            legacy behaviour is used unchanged. When a scope is supplied the first post-processor must be a
+            built-in ``FilthReplacer(include_type=True, include_count=True, include_hash=False)`` and a
+            dictionary's keys must all be strings.
+        :type numbering: Optional[NumberingScope]
         """
         if 'replace_with' in kwargs:
             warnings.warn("Use of replace_with is depreciated in favour of using PostProcessors", DeprecationWarning)
 
+        if numbering is None:
+            return self._clean_documents_without_numbering(documents, **kwargs)
+        return self._clean_documents_with_numbering(documents=documents, numbering=numbering, **kwargs)
+
+    def _clean_documents_without_numbering(self, documents: Union[Sequence[str], Dict[Optional[str], str]],
+                                           **kwargs) -> Union[Dict[Optional[str], str], Sequence[str]]:
         # We are collating all Filths so that they can all be passed to the post processing step together.
         # This is needed for some operations within the PostProcesssors.
         # It could be improved if we know which post processors need collated Filths.
@@ -284,6 +335,130 @@ class Scrubber:
 
         return clean_documents
 
+    def _clean_documents_with_numbering(
+            self,
+            documents: Union[Sequence[str], Dict[Optional[str], str]],
+            numbering: NumberingScope,
+            **kwargs,
+    ) -> Union[Dict[Optional[str], str], Sequence[str]]:
+        """Clean a batch of documents using a transactional :class:`NumberingScope`."""
+        self._validate_numbering(numbering=numbering, documents=documents)
+
+        if isinstance(documents, list):
+            # List order (not the lexicographic string ordering of the internal document names) determines
+            # the numbering order.
+            document_ranks = {str(index): index for index in range(len(documents))}  # type: Dict[Optional[str], int]
+        elif isinstance(documents, dict):
+            # Dictionary keys are numbered in ascending key order, while the returned mapping keeps the
+            # insertion order of the input.  Validation above already guaranteed that every key is a str.
+            document_ranks = {
+                key: rank
+                for rank, key in enumerate(sorted(key for key in documents.keys() if isinstance(key, str)))
+            }
+        else:
+            raise TypeError(
+                'documents type should be one of: list of strings or a dict of strings with the key as the '
+                'document title.'
+            )
+
+        with numbering.transaction() as transaction:
+            # A single detection pass over every document; merging gives the same overlapping-hit groups
+            # that the normal cleaning path uses.
+            filth_list = list(
+                self.iter_filth_documents(documents=documents, run_post_processors=False)
+            )  # type: Sequence[Filth]
+
+            ordered_leaves = self._ordered_numbering_leaves(filth_list, document_ranks)
+            for filth in ordered_leaves:
+                transaction.reserve(filth.type, filth.text)
+
+            filth_list = self._post_process_filth_list(filth_list, numbering=transaction)
+
+            if isinstance(documents, list):
+                return [
+                    self._replace_text(text=text, filth_list=filth_list, document_name=str(name), **kwargs)
+                    for name, text in enumerate(documents)
+                ]
+            else:
+                return {
+                    name: self._replace_text(text=text, filth_list=filth_list, document_name=name, **kwargs)
+                    for name, text in documents.items()
+                }
+
+    def _validate_numbering(
+            self,
+            numbering: Any,
+            documents: Any = None,
+    ) -> None:
+        """Validate the preconditions for scope-based numbering, raising ``ValueError`` on misuse."""
+        if not isinstance(numbering, NumberingScope):
+            raise ValueError(
+                'numbering must be a scrubadub.NumberingScope instance or None, got {} of type {!r}.'.format(
+                    numbering, type(numbering).__name__
+                )
+            )
+
+        if len(self._post_processors) == 0 or not isinstance(self._post_processors[0], FilthReplacer):
+            raise ValueError(
+                'When numbering is enabled, the first post-processor must be the built-in '
+                'scrubadub.post_processors.FilthReplacer(include_type=True, include_count=True, '
+                'include_hash=False).'
+            )
+
+        first_post_processor = self._post_processors[0]
+        if not (
+            getattr(first_post_processor, 'include_type', False) is True
+            and getattr(first_post_processor, 'include_count', False) is True
+            and getattr(first_post_processor, 'include_hash', True) is False
+        ):
+            raise ValueError(
+                'When numbering is enabled, the first post-processor must be the built-in '
+                'FilthReplacer configured with include_type=True, include_count=True and '
+                'include_hash=False; got include_type={!r}, include_count={!r}, include_hash={!r}.'.format(
+                    getattr(first_post_processor, 'include_type', None),
+                    getattr(first_post_processor, 'include_count', None),
+                    getattr(first_post_processor, 'include_hash', None),
+                )
+            )
+
+        if documents is not None and isinstance(documents, dict):
+            for key in documents.keys():
+                if not isinstance(key, str):
+                    raise ValueError(
+                        'documents dict keys must all be strings when numbering is enabled; found key {!r} '
+                        'of type {}.'.format(key, type(key).__name__)
+                    )
+
+    @staticmethod
+    def _ordered_numbering_leaves(
+            merged_filth_list: Sequence[Filth],
+            document_ranks: Dict[Optional[str], int],
+    ) -> List[Filth]:
+        """Return the individual sub-hits in the canonical numbering order.
+
+        The order is: documents in the order given by ``document_ranks`` (list order or ascending dict
+        keys), then start position ascending, then longer filths first at the same start.  The sort is
+        stable, so fully tied filths keep their original detection order (the order in which the merged
+        sub-hits were collected).  Each sub-hit of a :class:`MergedFilth` is returned separately so that
+        every overlapping constituent gets its own number.
+        """
+        leaves = []  # type: List[Filth]
+        for filth in merged_filth_list:
+            if isinstance(filth, MergedFilth):
+                leaves.extend(filth.filths)
+            else:
+                leaves.append(filth)
+
+        leaves.sort(key=lambda f: (
+            document_ranks.get(getattr(f, 'document_name', None), len(document_ranks)),
+            f.beg,
+            -f.end,
+        ))
+
+        # A filth without a type contributes no count piece to the FilthReplacer label (it is skipped by
+        # filth_label), so it must not reserve a number either.
+        return [filth for filth in leaves if getattr(filth, 'type', None) is not None]
+
     def _replace_text(
             self, text: str, filth_list: Sequence[Filth], document_name: Optional[str], **kwargs
     ) -> str:
@@ -305,12 +480,22 @@ class Scrubber:
             clean_chunks.append(text[filth.end:])
         return u''.join(clean_chunks)
 
-    def _post_process_filth_list(self, filth_list: Sequence[Filth]) -> Sequence[Filth]:
+    def _post_process_filth_list(
+            self,
+            filth_list: Sequence[Filth],
+            numbering: Optional[_NumberingTransaction] = None,
+    ) -> Sequence[Filth]:
         # We are collating all Filths so that they can all be passed to the post processing step together.
         # This is needed for some operations within the PostProcesssors.
         # It could be improved if we know which post processors need collated Filths.
-        for post_processor in self._post_processors:
-            filth_list = post_processor.process_filth(filth_list)
+        for index, post_processor in enumerate(self._post_processors):
+            # Scope numbering is consumed by the validated, built-in FilthReplacer that is the first
+            # post-processor.  Every later post-processor keeps the original one-argument interface and
+            # only rewrites the replacement strings produced by the replacer.
+            if numbering is not None and index == 0 and isinstance(post_processor, FilthReplacer):
+                filth_list = post_processor.process_filth(filth_list, numbering=numbering)
+            else:
+                filth_list = post_processor.process_filth(filth_list)
 
         return filth_list
 

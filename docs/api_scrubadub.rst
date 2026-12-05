@@ -42,3 +42,14 @@ different types of ``Filth``.
     :undoc-members:
     :show-inheritance:
 
+
+scrubadub.NumberingScope
+------------------------
+
+An independent, thread-safe numbering table used to share deterministic per-type replacement
+numbers across multiple ``Scrubber.clean`` / ``Scrubber.clean_documents`` calls.
+
+.. autoclass:: scrubadub.numbering.NumberingScope
+    :members:
+    :show-inheritance:
+
