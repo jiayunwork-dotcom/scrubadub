@@ -3,6 +3,7 @@ from typing import Union, List, Dict, Sequence, Optional
 
 # convenient imports
 from .scrubbers import Scrubber
+from .numbering import NumberingScope
 from . import filth
 from . import detectors
 from . import post_processors
@@ -10,8 +11,8 @@ from .filth import Filth
 
 __version__ = VERSION = "2.0.1"
 __all__ = [
-    'Scrubber', 'filth', 'detectors', 'post_processors', 'clean', 'clean_documents', 'list_filth',
-    'list_filth_documents',
+    'Scrubber', 'NumberingScope', 'filth', 'detectors', 'post_processors', 'clean', 'clean_documents',
+    'list_filth', 'list_filth_documents',
 ]
 
 

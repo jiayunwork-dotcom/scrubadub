@@ -3,13 +3,16 @@ import os
 import math
 import hashlib
 
-from typing import Sequence, Optional, Union, Dict
+from typing import Sequence, Optional, Union, Dict, TYPE_CHECKING
 from collections import defaultdict
 
 from scrubadub.filth import Filth, MergedFilth, TaggedEvaluationFilth
 from scrubadub.post_processors.base import PostProcessor
 from scrubadub.post_processors.catalogue import register_post_processor
 from scrubadub import utils
+
+if TYPE_CHECKING:
+    from scrubadub.numbering import _NumberingTransaction
 
 
 class FilthReplacer(PostProcessor):
@@ -43,7 +46,7 @@ class FilthReplacer(PostProcessor):
     # NOTE: this is not an efficient way to store this in memory. could
     # alternatively hash the type and text and do away with the overhead
     # bits of storing the tuple in the lookup
-    typed_lookup = defaultdict(lambda: utils.Lookup(), {})  # type: Dict[str, utils.Lookup]
+    typed_lookup: Dict[str, utils.Lookup] = defaultdict(lambda: utils.Lookup(), {})
 
     def __init__(self, include_type: bool = True, include_count: bool = False, include_hash: bool = False,
                  uppercase: bool = True, separator: Optional[str] = None, hash_length: Optional[int] = None,
@@ -83,11 +86,15 @@ class FilthReplacer(PostProcessor):
         """Reset the lookups that maintain a map of filth to a numeric ID."""
         cls.typed_lookup = defaultdict(lambda: utils.Lookup(), {})
 
-    def filth_label(self, filth: Filth) -> str:
+    def filth_label(self, filth: Filth, numbering: Optional["_NumberingTransaction"] = None) -> str:
         """This function takes a filth and creates a label that can be used to replace the original text.
 
         :param filth: Limit the named entities to those in this list, defaults to ``{'PERSON', 'PER', 'ORG'}``
         :type filth: Filth
+        :param numbering: An optional, per-cleaning :class:`~scrubadub.NumberingScope` transaction.  When
+            provided the count pieces use the scope's per-type numbers instead of the legacy class-level
+            ``typed_lookup`` table.
+        :type numbering: optional
         :return: The replacement label that should be used for this `Filth`.
         :rtype: str
 
@@ -113,7 +120,13 @@ class FilthReplacer(PostProcessor):
                 replacement_pieces.append(filth_type)
 
             if self.include_count:
-                replacement_pieces.append(str(FilthReplacer.typed_lookup[filth_type][f.text.lower()]))
+                if numbering is not None:
+                    # Scope numbering is keyed by the raw ``Filth.type`` and the lower-cased text, matching
+                    # ``NumberingScope.lookup`` and the order in which the Scrubber reserves the numbers.
+                    number = numbering.number_for(getattr(f, 'type'), f.text)
+                else:
+                    number = FilthReplacer.typed_lookup[filth_type][f.text.lower()]
+                replacement_pieces.append(str(number))
 
             if self.include_hash:
                 replacement_pieces.append(FilthReplacer.get_hash(f.text.lower(), self.hash_salt, self.hash_length))
@@ -149,16 +162,20 @@ class FilthReplacer(PostProcessor):
             dklen=math.ceil(length / 2),
         ).hex()[:length]
 
-    def process_filth(self, filth_list: Sequence[Filth]) -> Sequence[Filth]:
+    def process_filth(self, filth_list: Sequence[Filth],
+                      numbering: Optional["_NumberingTransaction"] = None) -> Sequence[Filth]:
         """Processes the filth to replace the original text
 
         :param filth_list: The text to be hashed
         :type filth_list: Sequence[Filth]
+        :param numbering: An optional per-cleaning ``NumberingScope`` transaction used to assign the count
+            numbers instead of the legacy class-level lookup.
+        :type numbering: optional
         :return: The processed filths
         :rtype: Sequence[Filth]
         """
         for filth_item in filth_list:
-            filth_item.replacement_string = self.filth_label(filth=filth_item)
+            filth_item.replacement_string = self.filth_label(filth=filth_item, numbering=numbering)
 
         return filth_list
 
