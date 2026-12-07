@@ -47,3 +47,19 @@ class InvalidReplaceWith(ScrubadubException):
             'replace_with functionality, please make a suggestion at '
             '%(issues_url)s'
         ))
+
+
+class ConfigurationChangedError(ScrubadubException):
+    """Raised when the detectors or post-processors registered on a
+    :class:`~scrubadub.Scrubber` are successfully added or removed while a
+    cleaning call or filth iteration that started earlier is still in
+    progress.
+
+    Every processing run works from an immutable snapshot of the detectors and
+    post-processors that were registered when the run started (``clean`` and
+    ``clean_documents`` freeze their configuration when called; ``iter_filth``
+    and ``iter_filth_documents`` freeze theirs on the first ``next`` call).  A
+    run may either complete using that snapshot or raise this error before it
+    delivers any result; once an iterator has yielded its first filth the rest
+    of the iteration is always delivered from the same snapshot.
+    """

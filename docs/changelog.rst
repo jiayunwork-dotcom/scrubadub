@@ -11,6 +11,20 @@ latest changes in development for next release
 
 .. THANKS FOR CONTRIBUTING; MENTION WHAT YOU DID IN THIS SECTION HERE!
 
+Scrubber
+^^^^^^^^
+
+* A ``Scrubber`` now freezes its detector and post-processor configuration for each
+  cleaning call or filth iteration. ``clean``/``clean_documents`` use the plugins
+  registered when the call started for the whole batch, while ``iter_filth``/
+  ``iter_filth_documents`` freeze theirs on the first ``next()`` call, so adding or
+  removing detectors or post-processors mid-run can no longer change the labels or
+  results delivered by the run that already started.
+* Added ``scrubadub.exceptions.ConfigurationChangedError``, which may be raised before
+  any result is delivered when the registered detectors or post-processors are
+  successfully added or removed while a run is in progress. Rejected runs using a
+  ``NumberingScope`` commit no numbers; numbers from earlier successful calls are kept.
+
 2.0.1
 -----
 

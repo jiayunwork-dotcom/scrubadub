@@ -377,3 +377,64 @@ However, `PostProcessor`\ s could be used for many tasks including validation an
 
 Following the API of the `Detectors` you can similarly add and remove `PostProcessors` with
 ``Scrubber.remove_post_processor`` and ``Scrubber.add_post_processor``.
+
+Reconfiguring a Scrubber while it is processing
+-----------------------------------------------
+
+A running cleaning call or filth iteration always uses the detectors and
+post-processors that were registered when it started, even if the
+``Scrubber`` is reconfigured (for example, the ``FilthReplacer`` is swapped)
+before it finishes.
+
+* ``Scrubber.clean()`` and ``Scrubber.clean_documents()`` freeze their
+  configuration when they are called, and use those detectors and
+  post-processors, in their registration order, for the whole call or the whole
+  batch of documents.
+* ``Scrubber.iter_filth()`` and ``Scrubber.iter_filth_documents()`` freeze
+  their configuration lazily, on the first ``next()`` call on the iterator.
+  Once the first filth has been yielded, the rest of the iteration is delivered
+  from the same frozen configuration.
+* Only successful ``add_detector``, ``remove_detector``,
+  ``add_post_processor`` and ``remove_post_processor`` calls count as
+  configuration changes. Changing an attribute on an object that is already
+  registered does not.
+* Processing that starts after an add or remove returns uses the new
+  configuration; the return values and exceptions of the add/remove methods
+  themselves are unchanged.
+
+When a configuration change is observed before any result has been delivered,
+the run may either complete using its frozen configuration or raise
+``scrubadub.exceptions.ConfigurationChangedError``. After an iterator has
+yielded its first filth it never raises this error: the remaining filths always
+follow the same configuration. Iterations created with
+``run_post_processors=False`` only depend on the registered detectors, so
+adding or removing post-processors never affects them.
+
+.. code-block:: python
+
+    import scrubadub
+
+    scrubber = scrubadub.Scrubber()
+    # The iterator does not freeze anything just by being created.
+    filths = scrubber.iter_filth("contact me at joe@example.com")
+
+    # This change happens before the first next() call, so the iteration
+    # picks it up when it actually starts.
+    scrubber.remove_detector('email')
+    list(filths)  # [] - the email detector was no longer registered
+
+    # A fresh iteration started afterwards uses the current configuration.
+    scrubber.add_detector('email')
+    len(list(scrubber.iter_filth("contact me at joe@example.com")))  # 1
+
+If a run is rejected with ``ConfigurationChangedError`` and it was using a
+:class:`scrubadub.NumberingScope`, none of its tentative replacement numbers
+are committed: they do not appear in ``NumberingScope.lookup()`` and do not
+consume numbers, while numbers committed by earlier successful calls are
+retained.
+
+Detector and post-processor callbacks never hold any scrubber-wide lock, so
+adding or removing registered objects always completes, even while another
+callback is blocked; a separate run using a different ``NumberingScope`` is not
+blocked either. A callback that itself reconfigures the ``Scrubber`` follows
+the same rules as a reconfiguration from any other thread.
